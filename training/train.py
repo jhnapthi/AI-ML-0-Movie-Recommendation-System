@@ -8,7 +8,7 @@ import numpy as np
 from scipy.sparse import csr_matrix, save_npz
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
-from sklearn.decomposition import TruncatedSVD
+from sklearn.decomposition import TruncatedSVD, PCA
 from nltk.stem.snowball import SnowballStemmer
 import pickle
 import json
@@ -19,19 +19,33 @@ warnings.filterwarnings('ignore')
 
 
 class MovieRecommenderTrainer:
-    def __init__(self, output_dir='./models', use_dimensionality_reduction=True, n_components=500):
+    def __init__(
+        self,
+        output_dir: str = './models',
+        use_dimensionality_reduction: bool = True,
+        n_components: int = 500,
+        reduction_algorithm: str = 'svd',
+    ):
         """
         Initialize the trainer with advanced configurations
         
         Args:
             output_dir: Directory to save trained models
-            use_dimensionality_reduction: Use SVD to reduce memory footprint
-            n_components: Number of latent features for SVD
+            use_dimensionality_reduction: Enable dimensionality reduction step
+            n_components: Target number of latent features
+            reduction_algorithm: Algorithm to use for dimensionality reduction.
+                Supported values:
+                    - 'svd'  (default): TruncatedSVD on sparse TF-IDF
+                    - 'pca'           : PCA on dense TF-IDF (for smaller datasets)
         """
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(exist_ok=True)
+
+        # Kept name for backward-compatibility with existing config keys
         self.use_svd = use_dimensionality_reduction
         self.n_components = n_components
+        self.reduction_algorithm = (reduction_algorithm or 'svd').lower()
+
         self.stemmer = SnowballStemmer('english')
         
     def load_data(self, data_path):
@@ -225,31 +239,76 @@ class MovieRecommenderTrainer:
         return tfidf_matrix, tfidf
     
     def compute_similarity_matrix(self, tfidf_matrix):
-        """Compute similarity with optional dimensionality reduction"""
-        if self.use_svd and tfidf_matrix.shape[0] > 1000:
-            print(f"Applying SVD dimensionality reduction to {self.n_components} components...")
-            
+        """Compute similarity with optional dimensionality reduction."""
+        n_samples, n_features = tfidf_matrix.shape
+
+        if self.use_svd and n_samples > 1000:
             # Adjust components based on matrix size
             n_components = min(
                 self.n_components,
-                tfidf_matrix.shape[0] - 1,
-                tfidf_matrix.shape[1] - 1
+                n_samples - 1,
+                n_features - 1,
             )
-            
-            svd = TruncatedSVD(n_components=n_components, random_state=42)
-            reduced_matrix = svd.fit_transform(tfidf_matrix)
-            
-            explained_var = svd.explained_variance_ratio_.sum()
-            print(f"Explained variance ratio: {explained_var:.3f}")
+
+            algo = self.reduction_algorithm
+            print(
+                f"Applying {algo.upper()} dimensionality reduction "
+                f"to {n_components} components..."
+            )
+
+            reducer = None
+            reduced_matrix = None
+
+            if algo == 'pca':
+                # PCA requires a dense matrix; only use it when feasible
+                max_dense_elements = 5_000_000  # safety cap to avoid OOM
+                total_elements = int(n_samples) * int(n_features)
+
+                if total_elements > max_dense_elements:
+                    print(
+                        "Dataset is too large for dense PCA "
+                        f"({total_elements:,} elements). Falling back to TruncatedSVD."
+                    )
+                    reducer = TruncatedSVD(
+                        n_components=n_components,
+                        random_state=42,
+                    )
+                    reduced_matrix = reducer.fit_transform(tfidf_matrix)
+                else:
+                    print(
+                        f"Using PCA on dense TF-IDF matrix "
+                        f"(elements={total_elements:,})..."
+                    )
+                    dense_matrix = tfidf_matrix.toarray()
+                    reducer = PCA(
+                        n_components=n_components,
+                        random_state=42,
+                    )
+                    reduced_matrix = reducer.fit_transform(dense_matrix)
+            else:
+                # Default and backward-compatible path: TruncatedSVD on sparse TF-IDF
+                reducer = TruncatedSVD(
+                    n_components=n_components,
+                    random_state=42,
+                )
+                reduced_matrix = reducer.fit_transform(tfidf_matrix)
+
+            if hasattr(reducer, 'explained_variance_ratio_'):
+                explained_var = reducer.explained_variance_ratio_.sum()
+                print(f"Explained variance ratio: {explained_var:.3f}")
+
             print(f"Reduced matrix shape: {reduced_matrix.shape}")
-            
+
             # For very large datasets, compute similarity in chunks
             if reduced_matrix.shape[0] > 50000:
                 print("Computing similarity in chunks for large dataset...")
                 chunk_size = 10000
                 n_chunks = (reduced_matrix.shape[0] + chunk_size - 1) // chunk_size
                 
-                similarity_matrix = np.zeros((reduced_matrix.shape[0], reduced_matrix.shape[0]), dtype=np.float32)
+                similarity_matrix = np.zeros(
+                    (reduced_matrix.shape[0], reduced_matrix.shape[0]),
+                    dtype=np.float32,
+                )
                 
                 for i in range(n_chunks):
                     start_i = i * chunk_size
@@ -257,17 +316,17 @@ class MovieRecommenderTrainer:
                     
                     chunk_sim = cosine_similarity(
                         reduced_matrix[start_i:end_i],
-                        reduced_matrix
+                        reduced_matrix,
                     )
                     similarity_matrix[start_i:end_i, :] = chunk_sim
                     
                     if (i + 1) % 5 == 0:
                         print(f"Processed {i+1}/{n_chunks} chunks")
             else:
-                print("Computing cosine similarity...")
+                print("Computing cosine similarity on reduced space...")
                 similarity_matrix = cosine_similarity(reduced_matrix)
             
-            return similarity_matrix.astype(np.float32), svd
+            return similarity_matrix.astype(np.float32), reducer
         else:
             print("Computing cosine similarity (no dimensionality reduction)...")
             similarity_matrix = cosine_similarity(tfidf_matrix, tfidf_matrix)
@@ -310,7 +369,7 @@ class MovieRecommenderTrainer:
         with open(self.output_dir / 'tfidf_vectorizer.pkl', 'wb') as f:
             pickle.dump(tfidf_vectorizer, f)
         
-        # Save SVD model if used
+        # Save dimensionality-reduction model if used
         if svd_model:
             with open(self.output_dir / 'svd_model.pkl', 'wb') as f:
                 pickle.dump(svd_model, f)
@@ -319,7 +378,12 @@ class MovieRecommenderTrainer:
         config = {
             'n_movies': len(df),
             'use_svd': self.use_svd,
-            'n_components': self.n_components if svd_model else None,
+            'reduction_algorithm': self.reduction_algorithm,
+            'n_components': (
+                getattr(svd_model, 'n_components', self.n_components)
+                if svd_model
+                else None
+            ),
             'matrix_shape': similarity_matrix.shape,
             'dataset': 'TMDB 2023 (930K movies)'
         }
